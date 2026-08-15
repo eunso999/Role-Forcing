@@ -1,0 +1,39 @@
+# Role-split memory + Self-Forcing — 60s (240 latent frames), 4 memory slots
+# Cache structure: [Sink 3] + [Memory 4] + [Recent 2] + [New 3] = 12
+# One memory frame per entry in ema_alphas, geometric from slow to fast.
+# The recent window shrinks automatically: recent = local_attn_size - sink - N - new.
+
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+num_frame_per_block: 3
+
+model_name: Wan2.1-T2V-1.3B
+model_kwargs:
+  local_attn_size: 12
+  timestep_shift: 5.0
+  sink_size: 3
+  recent_size: 2
+  use_block_rope: true
+  compression_method: role
+  ema_alphas: [0.003, 0.01, 0.03, 0.1]
+  # per-head split: diagonal -> per-(h,w) EMA, non-diagonal -> content merge
+  head_types_csv: attn_logs/head_groups_sink0/head_types.csv
+  diag_threshold: 0.5
+
+# Inference
+data_path: prompts/moviegenbench_128_refined.txt
+output_folder: outputs/selfforcing_role/60s_mem4
+inference_iter: -1
+num_output_frames: 240
+use_ema: true
+seed: 0
+num_samples: 1
+save_with_index: true
+global_sink: true
+context_noise: 0
+
+generator_ckpt: checkpoints/self_forcing_dmd.pt

@@ -173,6 +173,13 @@ class WanDiffusionWrapper(torch.nn.Module):
             ema_alpha_long=0.01,
             ema_alpha_short=0.1,
             ema_adaptive=False,
+            ema_alphas=None,
+            ema_alphas_diag=None,
+            ema_alphas_nondiag=None,
+            nondiag_memory='ema',
+            head_types_csv=None,
+            diag_threshold=None,
+            head_types_column='diag_share',
     ):
         super().__init__()
 
@@ -181,7 +188,13 @@ class WanDiffusionWrapper(torch.nn.Module):
                 f"checkpoints/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size,
                 recent_size=recent_size, use_block_rope=use_block_rope, compression_method=compression_method,
                 ema_alpha_long=ema_alpha_long, ema_alpha_short=ema_alpha_short,
-                ema_adaptive=ema_adaptive)
+                ema_adaptive=ema_adaptive,
+                ema_alphas=ema_alphas,
+                ema_alphas_diag=ema_alphas_diag,
+                ema_alphas_nondiag=ema_alphas_nondiag,
+                nondiag_memory=nondiag_memory,
+                head_types_csv=head_types_csv, diag_threshold=diag_threshold,
+                head_types_column=head_types_column)
         else:
             self.model = WanModel.from_pretrained(f"checkpoints/{model_name}/")
         self.model.eval()

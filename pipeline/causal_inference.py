@@ -294,6 +294,12 @@ class CausalInferencePipeline(torch.nn.Module):
                 "token_temporal_indices": torch.zeros([batch_size, kv_cache_size], dtype=torch.long, device=blk_device),
                 "token_spatial_indices": torch.zeros([batch_size, kv_cache_size], dtype=torch.long, device=blk_device),
                 # For output_preserve compression: store selection computed at t=1000
+                # cluster/role compression: running-mean spatial position of each
+                # memory prototype, [B, n_mem, frame_seqlen].  Identity at init
+                # (slot i <- position i); drifts only where tokens are re-assigned by
+                # content.  n_mem = len(ema_alphas) is a model attribute, so the
+                # attention module allocates this lazily on first use -- the key is
+                # absent here on purpose.
                 "selected_token_indices": None,
                 "original_spatial_indices": None
             })

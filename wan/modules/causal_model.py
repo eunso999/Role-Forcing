@@ -14,10 +14,116 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from torch.nn.attention.flex_attention import BlockMask
 from diffusers.models.modeling_utils import ModelMixin
+import torch.nn.functional as F
 import torch.nn as nn
 import torch
 import math
+import os
 import torch.distributed as dist
+
+from utils.attn_logger import ATTN_LOGGER
+
+_CLUSTER_DEBUG = bool(int(os.environ.get('CLUSTER_DEBUG', '0')))
+_CLUSTER_DEBUG_LOG = []
+_SIMDIAG = bool(int(os.environ.get('SIM_DIAG', '0')))
+_SIMDIAG_LOG = []
+_ROLEDIAG = bool(int(os.environ.get('ROLE_DIAG', '0')))
+_ROLEDIAG_LOG = []
+_PHDIAG = bool(int(os.environ.get('PERHEAD_DIAG', '0')))
+_PHDIAG_LOG = []
+
+
+def _diagnose_similarity(ev_k, proto_k, ev_sp, frame_seqlen, head_mask=None):
+    """Is the cosine match driven by CONTENT or by a per-position bias?
+
+    Records, for each evicted token: the rank its OWN spatial slot gets, the top-1
+    margin, and the same after CENTERING (subtracting each slot's mean key, which
+    removes whatever component is common to that position across time).
+    """
+    B, E, n, d = ev_k.shape
+    M = proto_k.shape[1]
+    sel = slice(None) if head_mask is None else head_mask
+    e = ev_k[:, :, sel].reshape(B, E, -1).float()[0]        # [E, F]
+    p = proto_k[:, :, sel].reshape(B, M, -1).float()[0]     # [M, F]
+    own = ev_sp[0].long()                                   # [E] 자기 위치 슬롯
+
+    def stats(ee, pp):
+        sim = F.normalize(ee, dim=-1) @ F.normalize(pp, dim=-1).T   # [E, M]
+        order = sim.argsort(dim=-1, descending=True)
+        rank = (order == own[:, None]).float().argmax(dim=-1) + 1   # 자기 슬롯 순위
+        top2 = sim.topk(2, dim=-1).values
+        return (float((rank == 1).float().mean()), float(rank.median()),
+                float((top2[:, 0] - top2[:, 1]).mean()),
+                float(sim.gather(1, own[:, None]).mean()))
+
+    # 배정이 소수 prototype 에 쏠리는가
+    sim0 = F.normalize(e, dim=-1) @ F.normalize(p, dim=-1).T
+    asg = sim0.argmax(dim=-1)
+    cnt = torch.bincount(asg, minlength=M).float()
+    _SIMDIAG_LOG.append(("ASSIGN", int((cnt > 0).sum()), M, int(cnt.max()),
+                         float(cnt.max() / max(len(asg), 1))))
+    raw = stats(e, p)
+    # centering: 각 슬롯의 위치 고유 성분(= prototype 평균)을 양쪽에서 제거
+    mu = p.mean(dim=0, keepdim=True)
+    cen = stats(e - mu, p - mu)
+    _SIMDIAG_LOG.append((raw, cen))
+
+
+def _diagnose_perhead(ev_k, proto_k, ev_sp, frame_seqlen, head_mask, radius_grid=None):
+    """Is a PER-HEAD argmax more decisive than the flattened consensus one?
+
+    The current cluster path concatenates all heads into one n*d vector and takes a
+    single argmax shared by every head.  If averaging across heads is what destroyed
+    the top1-top2 margin (measured at 0.003), scoring each head in its own 128-dim
+    subspace should widen it.  Also reports how often heads even agree, and what a
+    displacement-limited candidate set would do to the margin.
+    """
+    B, E, n, d = ev_k.shape
+    M = proto_k.shape[1]
+    sel = head_mask if head_mask is not None else torch.ones(n, dtype=torch.bool, device=ev_k.device)
+    hs = torch.nonzero(sel).flatten()[:6]                     # 최대 6개 head 만 표본
+    e = ev_k[0].float(); p = proto_k[0].float()               # [E,n,d], [M,n,d]
+
+    # (a) 현재 방식: head 축 flatten -> 배정 1개
+    ef = F.normalize(e[:, sel].reshape(E, -1), dim=-1)
+    pf = F.normalize(p[:, sel].reshape(M, -1), dim=-1)
+    sf = ef @ pf.T                                            # [E, M]
+    t2 = sf.topk(2, dim=-1)
+    flat_margin = float((t2.values[:, 0] - t2.values[:, 1]).mean())
+    flat_assign = sf.argmax(-1)
+
+    # (b) head 별로 각각
+    margins, agree_flat, own = [], [], []
+    per_assign = []
+    for h in hs:
+        eh = F.normalize(e[:, h], dim=-1); ph = F.normalize(p[:, h], dim=-1)
+        sh = eh @ ph.T                                        # [E, M]
+        k2 = sh.topk(2, dim=-1)
+        margins.append(float((k2.values[:, 0] - k2.values[:, 1]).mean()))
+        a = sh.argmax(-1); per_assign.append(a)
+        agree_flat.append(float((a == flat_assign).float().mean()))
+        own.append(float((a == ev_sp[0].long()).float().mean()))
+    pa = torch.stack(per_assign)                              # [h, E]
+    pair_agree = float((pa[:, None, :] == pa[None, :, :]).float().mean())
+
+    # (c) 변위 반경 제한을 걸면 마진이 어떻게 되는가 (head 0 기준)
+    rad = {}
+    if radius_grid is not None:
+        gh, gw = radius_grid
+        i = torch.arange(M, device=e.device); ph_, pw_ = i // gw, i % gw
+        h0 = hs[0]
+        eh = F.normalize(e[:, h0], dim=-1); pp = F.normalize(p[:, h0], dim=-1)
+        sh = eh @ pp.T
+        oh, ow = ev_sp[0].long() // gw, ev_sp[0].long() % gw
+        for r in (1, 2, 3):
+            near = ((ph_[None, :] - oh[:, None]).abs() <= r) & ((pw_[None, :] - ow[:, None]).abs() <= r)
+            masked = sh.masked_fill(~near, -1e4)
+            k = masked.topk(2, dim=-1).values
+            rad[r] = (float((k[:, 0] - k[:, 1]).mean()), float(near.sum(1).float().mean()))
+    _PHDIAG_LOG.append(dict(flat_margin=flat_margin, per_margin=margins,
+                            agree_with_flat=agree_flat, own_slot=own,
+                            head_pair_agree=pair_agree, radius=rad,
+                            heads=[int(x) for x in hs]))
 
 
 # wan 1.3B model has a weird channel / head configurations and require max-autotune to work with flexattention
@@ -44,7 +150,16 @@ def causal_rope_apply_with_spatial_indices(
         num_rolled_tokens: number of compressed tokens
         num_recent_tokens: number of recent tokens (always preserved)
         compressed_temporal_indices: [B, num_rolled_tokens] - original frame index for each compressed token
-        compressed_spatial_indices: [B, num_rolled_tokens] - original spatial position (0 to frame_seqlen-1) for each compressed token
+        compressed_spatial_indices: original spatial position (0..frame_seqlen-1) of each
+            compressed token.  Two accepted shapes:
+              [B, num_rolled_tokens]     -- one index per token, shared by all heads
+              [B, num_rolled_tokens, H]  -- PER-HEAD indices
+            The per-head form exists because different heads can compress the same
+            memory slot differently: a spatially-aligned (diagonal) head keeps slot i at
+            position i, while a content-clustered head lets slot i drift to whatever it
+            merged.  Only the SPATIAL axis differs -- the temporal index is a property of
+            the memory frame, so it stays shared.
+            With the [B, M] form the result is bit-identical to the previous behaviour.
 
     VECTORIZED VERSION: Avoids Python loops for performance.
     """
@@ -105,7 +220,9 @@ def causal_rope_apply_with_spatial_indices(
             # Block-relativistic: sequential based on position in compressed region
             comp_temporal = (compressed_temporal_base + comp_token_indices // frame_seqlen).clamp(0, max_t_idx)
 
-        # Spatial: use stored original positions if available
+        # Spatial: use stored original positions if available.
+        # comp_local is [T] (shared) or [T, H] (per-head); everything downstream
+        # keeps whichever rank it gets.
         if compressed_spatial_indices is not None:
             # Use first batch's spatial indices (assume same across batch)
             comp_local = compressed_spatial_indices[0].long()
@@ -144,20 +261,33 @@ def causal_rope_apply_with_spatial_indices(
     if not temporal_indices_list:
         return x
 
-    # Concatenate all indices
-    all_temporal = torch.cat(temporal_indices_list, dim=0)  # [L]
-    all_h = torch.cat(h_indices_list, dim=0)  # [L]
-    all_w = torch.cat(w_indices_list, dim=0)  # [L]
+    # Concatenate all indices.  Spatial entries may be [L_seg] (shared across heads)
+    # or [L_seg, H] (per-head); if ANY segment is per-head, broadcast the rest up to
+    # [L_seg, H] first so the concat is well defined.
+    per_head_spatial = any(t.dim() == 2 for t in h_indices_list)
+    if per_head_spatial:
+        h_indices_list = [t if t.dim() == 2 else t.unsqueeze(-1).expand(-1, n)
+                          for t in h_indices_list]
+        w_indices_list = [t if t.dim() == 2 else t.unsqueeze(-1).expand(-1, n)
+                          for t in w_indices_list]
+
+    all_temporal = torch.cat(temporal_indices_list, dim=0)  # [L]  (never per-head)
+    all_h = torch.cat(h_indices_list, dim=0)  # [L] or [L, H]
+    all_w = torch.cat(w_indices_list, dim=0)  # [L] or [L, H]
     L = all_temporal.shape[0]
 
     # Gather frequencies for all tokens at once
     freq_temporal = freq_t[all_temporal.long()]  # [L, c_t]
-    freq_height = freq_h[all_h.long()]  # [L, c_h]
-    freq_width = freq_w[all_w.long()]  # [L, c_w]
+    freq_height = freq_h[all_h.long()]  # [L, c_h] or [L, H, c_h]
+    freq_width = freq_w[all_w.long()]  # [L, c_w] or [L, H, c_w]
 
-    # Concatenate frequencies: [L, c]
-    all_freqs = torch.cat([freq_temporal, freq_height, freq_width], dim=-1)  # [L, c]
-    all_freqs = all_freqs.unsqueeze(1)  # [L, 1, c]
+    if per_head_spatial:
+        # [L, c_t] -> [L, H, c_t] so all three concat on the channel axis
+        freq_temporal = freq_temporal.unsqueeze(1).expand(-1, n, -1)
+        all_freqs = torch.cat([freq_temporal, freq_height, freq_width], dim=-1)  # [L, H, c]
+    else:
+        all_freqs = torch.cat([freq_temporal, freq_height, freq_width], dim=-1)  # [L, c]
+        all_freqs = all_freqs.unsqueeze(1)  # [L, 1, c] -- broadcasts over heads
 
     # Apply RoPE to x
     # x: [B, L, H, D] -> complex view
@@ -224,6 +354,105 @@ def causal_rope_apply(x, grid_sizes, freqs, start_frame=0, relative_frame_indice
 
 
 
+def load_head_types(csv_path, num_layers, num_heads, threshold=None, column="diag_share"):
+    """head_types.csv -> head mask [num_layers, num_heads] bool.
+
+    True means "treat like a diagonal head": per-(h,w) spatial EMA.  False means the
+    content-matched (cluster) path.
+
+    Columns: layer, head, <column>, ... , type.  If `threshold` is given the mask is
+    recomputed from `column` so a split can be swept without regenerating the CSV;
+    otherwise the stored `type` column is used verbatim.
+
+    `column` selects WHICH measured property drives the split.  'diag_share' is the
+    within-frame spatial structure; 'recent_mass' is how much of a head's attention
+    lands on the recent frames.  The two are near-orthogonal, so they give genuinely
+    different partitions -- see FINDINGS_role_kv_cache.md.
+    """
+    import csv as _csv
+    mask = torch.zeros(num_layers, num_heads, dtype=torch.bool)
+    seen = 0
+    with open(csv_path) as fh:
+        for row in _csv.DictReader(fh):
+            l, h = int(row["layer"]), int(row["head"])
+            if l >= num_layers or h >= num_heads:
+                continue
+            if threshold is None:
+                mask[l, h] = row["type"].strip() == "diagonal"
+            else:
+                if column not in row:
+                    raise KeyError(f"{csv_path}: no column {column!r}; has {list(row)}")
+                mask[l, h] = float(row[column]) >= threshold
+            seen += 1
+    if seen != num_layers * num_heads:
+        raise ValueError(f"{csv_path}: expected {num_layers*num_heads} rows, got {seen}")
+    return mask
+
+
+def cluster_merge_update(evicted_k, evicted_v, evicted_spatial,
+                         proto_k, proto_v, proto_spatial, alpha, head_mask=None):
+    """Content-aware online clustering update of memory prototypes.
+
+    Each evicted (un-roped) token is hard-assigned to the most cosine-similar memory
+    prototype; every prototype is then EMA-updated toward the mean of the tokens
+    assigned to it.  Prototypes that receive no token are left unchanged.  This
+    generalizes per-(h,w) EMA: it merges by *content* rather than by spatial slot.
+
+    Deterministic (argmax + matmul aggregation, no scatter_add), so it is safe under
+    torch.use_deterministic_algorithms(True).
+
+    Ported from SemanticForcing (wan/modules/causal_model.py:673), dropping the exp3
+    proto_count / proto_knorm bookkeeping.
+
+    Args:
+        evicted_k/evicted_v: [B, E, n, d] un-roped keys/values leaving the window.
+        evicted_spatial:     [B, E] original spatial index (0..frame_seqlen-1).
+        proto_k/proto_v:     [B, M, n, d] current memory prototypes.
+        proto_spatial:       [B, M] float running-mean spatial position.
+        alpha:               scalar EMA rate.
+        head_mask:           [n] bool -- restrict the SIMILARITY to these heads.  The
+                             update still writes every head; only the assignment is
+                             computed from the masked slice.  None = all heads.
+
+    Returns:
+        new_proto_k, new_proto_v: [B, M, n, d];  new_proto_spatial: [B, M] float
+    """
+    B, E, n, d = evicted_k.shape
+    M = proto_k.shape[1]
+
+    # Similarity in float32 for stability/determinism (bf16 accumulation is lossy).
+    if head_mask is None:
+        e_sim = evicted_k.reshape(B, E, n * d).float()
+        p_sim = proto_k.reshape(B, M, n * d).float()
+    else:
+        e_sim = evicted_k[:, :, head_mask].reshape(B, E, -1).float()
+        p_sim = proto_k[:, :, head_mask].reshape(B, M, -1).float()
+    e_feat = F.normalize(e_sim, dim=-1)
+    p_feat = F.normalize(p_sim, dim=-1)
+    sim = torch.matmul(e_feat, p_feat.transpose(1, 2))        # [B, E, M]
+    assign = sim.argmax(dim=-1)                               # [B, E]
+
+    A = F.one_hot(assign, num_classes=M).float()              # [B, E, M]
+    counts = A.sum(dim=1)                                     # [B, M]
+
+    # Assigned-token means via matmul (deterministic), float32 accumulation.
+    sum_k = torch.einsum('bem,bend->bmnd', A, evicted_k.float())
+    sum_v = torch.einsum('bem,bend->bmnd', A, evicted_v.float())
+    sum_s = torch.einsum('bem,be->bm', A, evicted_spatial.float())
+    denom = counts.clamp(min=1.0)
+    mean_k = sum_k / denom.view(B, M, 1, 1)
+    mean_v = sum_v / denom.view(B, M, 1, 1)
+    mean_s = sum_s / denom
+
+    # EMA only where a prototype actually received tokens.
+    mask = (counts > 0).float()
+    mk = mask.view(B, M, 1, 1)
+    new_k = proto_k.float() + alpha * mk * (mean_k - proto_k.float())
+    new_v = proto_v.float() + alpha * mk * (mean_v - proto_v.float())
+    new_s = proto_spatial + alpha * mask * (mean_s - proto_spatial)
+    return new_k.type_as(proto_k), new_v.type_as(proto_v), new_s
+
+
 class CausalWanSelfAttention(nn.Module):
 
     def __init__(self,
@@ -238,7 +467,13 @@ class CausalWanSelfAttention(nn.Module):
                  compression_method='eviction',
                  ema_alpha_long=0.01,
                  ema_alpha_short=0.1,
-                 ema_adaptive=False):
+                 ema_adaptive=False,
+                 ema_alphas=None,
+                 ema_alphas_diag=None,
+                 ema_alphas_nondiag=None,
+                 nondiag_memory='ema',
+                 head_types_csv=None,
+                 diag_threshold=None):
         """
         Args:
             sink_size: number of sink frames to preserve at the beginning
@@ -252,7 +487,7 @@ class CausalWanSelfAttention(nn.Module):
             ema_adaptive: if True, use per-token motion-based adaptive alpha (default False)
         """
         assert dim % num_heads == 0
-        assert compression_method in ['eviction', 'ema']
+        assert compression_method in ['eviction', 'ema', 'cluster', 'role']
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
@@ -264,9 +499,32 @@ class CausalWanSelfAttention(nn.Module):
         self.eps = eps
         self.use_block_rope = use_block_rope
         self.compression_method = compression_method
+        # [num_heads] bool, injected after construction for 'role' mode
+        self.diag_mask = None
         self.ema_alpha_long = ema_alpha_long
         self.ema_alpha_short = ema_alpha_short
         self.ema_adaptive = ema_adaptive
+        # One memory frame per alpha.  Defaults to the original
+        # [long, short] pair; more alphas = more memory slots, and the
+        # recent window shrinks by the same amount (total stays
+        # local_attn_size).
+        self.ema_alphas = ([float(a) for a in ema_alphas] if ema_alphas
+                           else [ema_alpha_long, ema_alpha_short])
+        # 'role' only: per-head-type rates.  Both lists have one entry per PHYSICAL
+        # memory frame; a head type gets "k memory slots" by having k DISTINCT values
+        # among them -- duplicated alphas start from the same seed and therefore stay
+        # bit-identical forever, so they act as one memory read twice.  This is the
+        # only way to vary slot count per head type: the KV cache is a single tensor
+        # and every head must attend the same number of key frames.
+        self.ema_alphas_diag = None
+        self.ema_alphas_nondiag = None
+        # 'role' only: what the non-diagonal heads keep in the memory slots.
+        #   'ema'  -> content-matched (cluster) EMA, the default
+        #   'sink' -> FROZEN early frames.  At the first eviction the memory region
+        #             still holds the raw frames sitting right after the sink, so
+        #             leaving it untouched turns those slots into extra sink frames;
+        #             block-relative RoPE already places them at those positions.
+        self.nondiag_memory = 'ema'
         # Support list/tuple local_attn_size by converting to list first (handles OmegaConf ListConfig)
         if not isinstance(local_attn_size, int) and hasattr(local_attn_size, "__iter__"):
             values = list(local_attn_size)
@@ -423,9 +681,10 @@ class CausalWanSelfAttention(nn.Module):
                 temp_k = kv_cache["k"].clone()
                 temp_v = kv_cache["v"].clone()
 
-                if self.compression_method == 'ema':
+                if self.compression_method in ('ema', 'cluster', 'role'):
                     # === EMA MEMORY COMPRESSION ===
-                    # Cache structure: [Sink 3] + [Long-term EMA 1] + [Short-term EMA 1] + [Recent 4] + [New 3] = 12
+                    # Cache structure: [Sink 3] + [Memory N] + [Recent R] + [New 3] = local_attn_size
+                    # N = len(ema_alphas) (default 2: long/short); R absorbs the rest.
                     # Long-term EMA: slow update (small alpha) - retains distant past
                     # Short-term EMA: fast update (large alpha) - captures recent trends
                     #
@@ -433,7 +692,7 @@ class CausalWanSelfAttention(nn.Module):
                     #   motion[pos] = ||evicted[pos] - old_ema[pos]||
                     #   high motion → large alpha, low motion → small alpha
 
-                    num_ema_frames = 2  # 1 long-term + 1 short-term
+                    num_ema_frames = len(self.ema_alphas)
                     ema_tokens = num_ema_frames * frame_seqlen
                     current_local_end = kv_cache["local_end_index"].item()
 
@@ -441,14 +700,12 @@ class CausalWanSelfAttention(nn.Module):
                     dynamic_recent_frames = self.local_attn_size - self.sink_size - num_ema_frames - num_new_frames
                     recent_tokens = dynamic_recent_frames * frame_seqlen
 
-                    # EMA positions (after sink)
-                    ema_long_start = sink_tokens
-                    ema_long_end = sink_tokens + frame_seqlen
-                    ema_short_start = ema_long_end
-                    ema_short_end = ema_short_start + frame_seqlen
-
-                    # Recent starts after EMA
-                    recent_start = ema_short_end
+                    # Memory positions (after sink): num_ema_frames slots of one frame
+                    # each, slot i at sink_tokens + i * frame_seqlen.
+                    mem_start = sink_tokens
+                    mem_end = sink_tokens + ema_tokens
+                    # Recent starts after the memory slots
+                    recent_start = mem_end
                     recent_end = current_local_end
                     actual_recent_tokens = recent_end - recent_start
 
@@ -457,24 +714,24 @@ class CausalWanSelfAttention(nn.Module):
                     temp_v[:, :sink_tokens] = kv_cache["v"][:, :sink_tokens].clone()
 
                     # Variables to pass to _apply_cache_updates
-                    alpha_long_for_cache = self.ema_alpha_long  # scalar or tensor
-                    alpha_short_for_cache = self.ema_alpha_short
+                    cluster_for_cache = None
+                    alpha_list_for_cache = list(self.ema_alphas)  # scalars or per-token tensors
                     evicted_k_for_cache = None
                     evicted_v_for_cache = None
 
                     if is_recompute:
                         # At recompute, cache already has updated layout from t=1000
                         # Just copy EMA and recent as-is, add new k/v
-                        temp_k[:, ema_long_start:ema_short_end] = kv_cache["k"][:, ema_long_start:ema_short_end].clone()
-                        temp_v[:, ema_long_start:ema_short_end] = kv_cache["v"][:, ema_long_start:ema_short_end].clone()
+                        temp_k[:, mem_start:mem_end] = kv_cache["k"][:, mem_start:mem_end].clone()
+                        temp_v[:, mem_start:mem_end] = kv_cache["v"][:, mem_start:mem_end].clone()
 
                         local_start_index = current_local_end - num_new_tokens
                         local_end_index = current_local_end
-                        num_kept_recent = local_start_index - ema_short_end
+                        num_kept_recent = local_start_index - mem_end
 
                         if num_kept_recent > 0:
-                            temp_k[:, ema_short_end:local_start_index] = kv_cache["k"][:, ema_short_end:local_start_index].clone()
-                            temp_v[:, ema_short_end:local_start_index] = kv_cache["v"][:, ema_short_end:local_start_index].clone()
+                            temp_k[:, mem_end:local_start_index] = kv_cache["k"][:, mem_end:local_start_index].clone()
+                            temp_v[:, mem_end:local_start_index] = kv_cache["v"][:, mem_end:local_start_index].clone()
 
                         temp_k[:, local_start_index:local_end_index] = k
                         temp_v[:, local_start_index:local_end_index] = v
@@ -482,7 +739,36 @@ class CausalWanSelfAttention(nn.Module):
                         # t=1000: Build new layout with EMA update
                         ema_initialized = "ema_initialized" in kv_cache and kv_cache["ema_initialized"]
 
-                        if not ema_initialized:
+                        if not ema_initialized and self.compression_method in ('cluster', 'role'):
+                            # Seed every memory frame with the first recent frame so
+                            # prototype j starts at spatial position j.  The 'ema' init
+                            # below broadcasts a GLOBAL mean into all slots, making every
+                            # prototype identical -- fatal for content matching, because
+                            # identical prototypes give identical cosine similarity and
+                            # argmax then collapses all tokens onto one slot.
+                            n_mem = len(self.ema_alphas)
+                            seed_k = kv_cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
+                            seed_v = kv_cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
+                            mem_k = seed_k.repeat(1, n_mem, 1, 1)
+                            mem_v = seed_v.repeat(1, n_mem, 1, 1)
+                            if (self.compression_method == 'role'
+                                    and self.nondiag_memory == 'sink'
+                                    and self.diag_mask is not None):
+                                # Non-diagonal heads keep what is already in the memory
+                                # region -- the raw post-sink frames -- instead of the
+                                # seed, and never update it afterwards.
+                                dmask = self.diag_mask.to(k.device).view(1, 1, -1, 1)
+                                mem_k = torch.where(
+                                    dmask, mem_k, kv_cache["k"][:, mem_start:mem_end])
+                                mem_v = torch.where(
+                                    dmask, mem_v, kv_cache["v"][:, mem_start:mem_end])
+                            temp_k[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_k
+                            temp_v[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_v
+                            init_sp = torch.arange(frame_seqlen, device=k.device,
+                                                   dtype=torch.float32).view(1, 1, -1).expand(b, n_mem, -1).clone()
+                            kv_cache["proto_spatial_mem"] = init_sp
+                            cluster_for_cache = (mem_k, mem_v, init_sp)
+                        elif not ema_initialized:
                             # First time: initialize EMA
                             if num_evicted_tokens > 0:
                                 evicted_k = kv_cache["k"][:, recent_start:recent_start + num_evicted_tokens]
@@ -498,82 +784,221 @@ class CausalWanSelfAttention(nn.Module):
                                     # Global mean (original behavior)
                                     evicted_k_mean = evicted_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
                                     evicted_v_mean = evicted_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
-                                temp_k[:, ema_long_start:ema_long_end] = evicted_k_mean
-                                temp_v[:, ema_long_start:ema_long_end] = evicted_v_mean
-                                temp_k[:, ema_short_start:ema_short_end] = evicted_k_mean
-                                temp_v[:, ema_short_start:ema_short_end] = evicted_v_mean
+                                temp_k[:, sink_tokens:sink_tokens + ema_tokens] = evicted_k_mean.repeat(1, num_ema_frames, 1, 1)
+                                temp_v[:, sink_tokens:sink_tokens + ema_tokens] = evicted_v_mean.repeat(1, num_ema_frames, 1, 1)
                                 evicted_k_for_cache = evicted_k_mean
                                 evicted_v_for_cache = evicted_v_mean
                             else:
-                                temp_k[:, ema_long_start:ema_long_end] = kv_cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
-                                temp_v[:, ema_long_start:ema_long_end] = kv_cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
-                                temp_k[:, ema_short_start:ema_short_end] = kv_cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
-                                temp_v[:, ema_short_start:ema_short_end] = kv_cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
+                                seed_k = kv_cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
+                                seed_v = kv_cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
+                                temp_k[:, sink_tokens:sink_tokens + ema_tokens] = seed_k.repeat(1, num_ema_frames, 1, 1)
+                                temp_v[:, sink_tokens:sink_tokens + ema_tokens] = seed_v.repeat(1, num_ema_frames, 1, 1)
+                        elif self.compression_method == 'role':
+                            # === PER-HEAD ROLE SPLIT, N MEMORY FRAMES ===
+                            # One frame per alpha in self.ema_alphas.  Within each frame
+                            # the diagonal heads get a per-(h,w) EMA (their slot IS their
+                            # identity) and the non-diagonal heads get a content-matched
+                            # merge; both produce [B, fs, n, d] so they are spliced on the
+                            # head axis.  Each head therefore holds N memories of its own
+                            # kind -- never a mix of the two.
+                            dm = self.diag_mask
+                            if dm is None:
+                                raise RuntimeError(
+                                    "compression_method='role' needs diag_mask; set "
+                                    "head_types_csv in the config")
+                            dm = dm.to(k.device)
+                            nd = ~dm
+                            n_mem = len(self.ema_alphas)
+                            mem_lo = [sink_tokens + i * frame_seqlen for i in range(n_mem)]
+                            old_k = [kv_cache["k"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                            old_v = [kv_cache["v"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                            if "proto_spatial_mem" not in kv_cache:
+                                kv_cache["proto_spatial_mem"] = torch.arange(
+                                    frame_seqlen, device=k.device, dtype=torch.float32
+                                ).view(1, 1, -1).expand(b, n_mem, -1).clone()
+                            ps_mem = kv_cache["proto_spatial_mem"]
+                            if num_evicted_tokens > 0:
+                                ev_k = kv_cache["k"][:, recent_start:recent_start + num_evicted_tokens]
+                                ev_v = kv_cache["v"][:, recent_start:recent_start + num_evicted_tokens]
+                                ev_sp = (torch.arange(num_evicted_tokens, device=k.device)
+                                         % frame_seqlen).unsqueeze(0).expand(b, -1)
+                                # (a) PER-POSITION mean for the diagonal heads.  NOT
+                                # ev_k.mean(dim=1): that averages over every evicted token
+                                # and broadcasts one vector into all frame_seqlen slots,
+                                # erasing the spatial structure these heads exist for.
+                                if num_evicted_tokens >= frame_seqlen:
+                                    n_ev = num_evicted_tokens // frame_seqlen
+                                    ev_k_mean = ev_k[:, :n_ev * frame_seqlen].view(
+                                        b, n_ev, frame_seqlen, n, d).mean(dim=1)
+                                    ev_v_mean = ev_v[:, :n_ev * frame_seqlen].view(
+                                        b, n_ev, frame_seqlen, n, d).mean(dim=1)
+                                else:
+                                    ev_k_mean = ev_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
+                                    ev_v_mean = ev_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
+                                if _SIMDIAG and len(_SIMDIAG_LOG) < 60:
+                                    _diagnose_similarity(ev_k, old_k[0], ev_sp, frame_seqlen, nd)
+                                if _PHDIAG and len(_PHDIAG_LOG) < 8:
+                                    _diagnose_perhead(ev_k, old_k[0], ev_sp, frame_seqlen, nd,
+                                                      radius_grid=(30, 52))
+                                m = dm.view(1, 1, -1, 1)
+                                new_k_l, new_v_l, new_ps_l = [], [], []
+                                a_diag = self.ema_alphas_diag or self.ema_alphas
+                                a_nd = self.ema_alphas_nondiag or self.ema_alphas
+                                nd_sink = self.nondiag_memory == 'sink'
+                                for i in range(n_mem):
+                                    ad, an = a_diag[i], a_nd[i]
+                                    sp_k = ad * ev_k_mean + (1 - ad) * old_k[i]
+                                    sp_v = ad * ev_v_mean + (1 - ad) * old_v[i]
+                                    if nd_sink:
+                                        # frozen: the slot keeps its seeded frame, so
+                                        # proto_spatial stays the identity as well
+                                        cl_k, cl_v, ps_i = old_k[i], old_v[i], ps_mem[:, i]
+                                    else:
+                                        cl_k, cl_v, ps_i = cluster_merge_update(
+                                            ev_k, ev_v, ev_sp, old_k[i], old_v[i],
+                                            ps_mem[:, i], an, head_mask=nd)
+                                    if _ROLEDIAG and len(_ROLEDIAG_LOG) < 3000:
+                                        # 비대각 head 에서 cluster 경로가 spatial 경로와
+                                        # 실제로 얼마나 다른 메모리를 만드는가.
+                                        # (a) 갱신 타깃 자체의 차이  (b) 갱신 결과의 차이
+                                        # 둘 다 old 대비 상대값으로 잰다.
+                                        sl = nd
+                                        o = old_k[i][:, :, sl].float()
+                                        sk = sp_k[:, :, sl].float()
+                                        ck = cl_k[:, :, sl].float()
+                                        den = o.norm() + 1e-8
+                                        _ROLEDIAG_LOG.append((
+                                            int(current_start // frame_seqlen), i,
+                                            float((ck - sk).norm() / den),      # 결과 차이
+                                            float((sk - o).norm() / den),       # spatial 이동량
+                                            float((ck - o).norm() / den),       # cluster 이동량
+                                        ))
+                                    new_k_l.append(torch.where(m, sp_k, cl_k))
+                                    new_v_l.append(torch.where(m, sp_v, cl_v))
+                                    new_ps_l.append(ps_i)
+                                mem_k = torch.cat(new_k_l, dim=1)          # [B, n_mem*fs, n, d]
+                                mem_v = torch.cat(new_v_l, dim=1)
+                                ps_new = torch.stack(new_ps_l, dim=1)      # [B, n_mem, fs]
+                                temp_k[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_k
+                                temp_v[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_v
+                                cluster_for_cache = (mem_k, mem_v, ps_new)
+                                if _CLUSTER_DEBUG and len(_CLUSTER_DEBUG_LOG) < 4000:
+                                    ident = torch.arange(frame_seqlen, device=k.device,
+                                                         dtype=ps_new.dtype)
+                                    drift = (ps_new[0, 0] - ident).abs()
+                                    _CLUSTER_DEBUG_LOG.append(
+                                        (int(current_start // frame_seqlen),
+                                         int((drift > 0.5).sum()), float(drift.mean()),
+                                         float(drift.max()), int((drift > 5).sum()),
+                                         int((drift > 50).sum())))
+                            else:
+                                for i, lo in enumerate(mem_lo):
+                                    temp_k[:, lo:lo + frame_seqlen] = old_k[i]
+                                    temp_v[:, lo:lo + frame_seqlen] = old_v[i]
+                        elif self.compression_method == 'cluster':
+                            # === CONTENT-MATCHED MERGE, N MEMORY FRAMES ===
+                            # Same slots as 'ema' but every evicted token is merged into
+                            # the most cosine-similar prototype instead of its own (h,w).
+                            n_mem = len(self.ema_alphas)
+                            mem_lo = [sink_tokens + i * frame_seqlen for i in range(n_mem)]
+                            old_k = [kv_cache["k"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                            old_v = [kv_cache["v"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                            if "proto_spatial_mem" not in kv_cache:
+                                kv_cache["proto_spatial_mem"] = torch.arange(
+                                    frame_seqlen, device=k.device, dtype=torch.float32
+                                ).view(1, 1, -1).expand(b, n_mem, -1).clone()
+                            ps_mem = kv_cache["proto_spatial_mem"]
+                            if num_evicted_tokens > 0:
+                                ev_k = kv_cache["k"][:, recent_start:recent_start + num_evicted_tokens]
+                                ev_v = kv_cache["v"][:, recent_start:recent_start + num_evicted_tokens]
+                                ev_sp = (torch.arange(num_evicted_tokens, device=k.device)
+                                         % frame_seqlen).unsqueeze(0).expand(b, -1)
+                                if _SIMDIAG and len(_SIMDIAG_LOG) < 60:
+                                    _diagnose_similarity(ev_k, old_k[0], ev_sp, frame_seqlen, None)
+                                new_k_l, new_v_l, new_ps_l = [], [], []
+                                for i, a in enumerate(self.ema_alphas):
+                                    ck, cv, ps_i = cluster_merge_update(
+                                        ev_k, ev_v, ev_sp, old_k[i], old_v[i], ps_mem[:, i], a)
+                                    new_k_l.append(ck); new_v_l.append(cv); new_ps_l.append(ps_i)
+                                mem_k = torch.cat(new_k_l, dim=1)
+                                mem_v = torch.cat(new_v_l, dim=1)
+                                ps_new = torch.stack(new_ps_l, dim=1)
+                                temp_k[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_k
+                                temp_v[:, sink_tokens:sink_tokens + n_mem * frame_seqlen] = mem_v
+                                cluster_for_cache = (mem_k, mem_v, ps_new)
+                                if _CLUSTER_DEBUG and len(_CLUSTER_DEBUG_LOG) < 4000:
+                                    ident = torch.arange(frame_seqlen, device=k.device,
+                                                         dtype=ps_new.dtype)
+                                    drift = (ps_new[0, 0] - ident).abs()
+                                    _CLUSTER_DEBUG_LOG.append(
+                                        (int(current_start // frame_seqlen),
+                                         int((drift > 0.5).sum()), float(drift.mean()),
+                                         float(drift.max()), int((drift > 5).sum()),
+                                         int((drift > 50).sum())))
+                            else:
+                                for i, lo in enumerate(mem_lo):
+                                    temp_k[:, lo:lo + frame_seqlen] = old_k[i]
+                                    temp_v[:, lo:lo + frame_seqlen] = old_v[i]
                         else:
-                            # Update EMA with evicted frames
-                            old_ema_long_k = kv_cache["k"][:, ema_long_start:ema_long_end].clone()
-                            old_ema_long_v = kv_cache["v"][:, ema_long_start:ema_long_end].clone()
-                            old_ema_short_k = kv_cache["k"][:, ema_short_start:ema_short_end].clone()
-                            old_ema_short_v = kv_cache["v"][:, ema_short_start:ema_short_end].clone()
+                            # === PER-POSITION EMA, N MEMORY FRAMES ===
+                            # One frame per alpha in self.ema_alphas, slow -> fast.
+                            n_mem = len(self.ema_alphas)
+                            mem_lo = [sink_tokens + i * frame_seqlen for i in range(n_mem)]
+                            old_k = [kv_cache["k"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                            old_v = [kv_cache["v"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
 
                             if num_evicted_tokens > 0:
                                 evicted_k = kv_cache["k"][:, recent_start:recent_start + num_evicted_tokens]
                                 evicted_v = kv_cache["v"][:, recent_start:recent_start + num_evicted_tokens]
 
-                                if self.ema_adaptive and num_evicted_tokens >= frame_seqlen:
+                                adaptive = self.ema_adaptive and num_evicted_tokens >= frame_seqlen
+                                if adaptive:
                                     # Per-position mean: preserves spatial structure
                                     num_evicted_frames = num_evicted_tokens // frame_seqlen
                                     evicted_k_mean = evicted_k[:, :num_evicted_frames * frame_seqlen].view(
                                         b, num_evicted_frames, frame_seqlen, n, d).mean(dim=1)
                                     evicted_v_mean = evicted_v[:, :num_evicted_frames * frame_seqlen].view(
                                         b, num_evicted_frames, frame_seqlen, n, d).mean(dim=1)
-
-                                    # Long-term EMA: uniform alpha (stable global scene summary)
-                                    alpha_long = self.ema_alpha_long
-
-                                    # Short-term EMA: adaptive per-token alpha based on motion
-                                    motion_short = (evicted_k_mean - old_ema_short_k).norm(dim=-1).mean(dim=-1)  # [B, frame_seqlen]
-                                    motion_short_norm = motion_short / (motion_short.max(dim=-1, keepdim=True).values + 1e-8)  # [0, 1]
-
-                                    alpha_short_min = self.ema_alpha_short * 0.1
-                                    alpha_short_max = self.ema_alpha_short * 5.0
-                                    alpha_short = (alpha_short_min + motion_short_norm * (alpha_short_max - alpha_short_min)).unsqueeze(-1).unsqueeze(-1)  # [B, frame_seqlen, 1, 1]
                                 else:
                                     # Original: global mean, scalar alpha
                                     evicted_k_mean = evicted_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
                                     evicted_v_mean = evicted_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
-                                    alpha_long = self.ema_alpha_long
-                                    alpha_short = self.ema_alpha_short
+
+                                alphas = []
+                                for i, a in enumerate(self.ema_alphas):
+                                    if adaptive and i > 0:
+                                        # Slot 0 (slowest) keeps a uniform alpha: it is the
+                                        # stable global scene summary.  Faster slots get a
+                                        # per-token alpha driven by how much that position
+                                        # moved -- high motion -> update harder.
+                                        motion = (evicted_k_mean - old_k[i]).norm(dim=-1).mean(dim=-1)  # [B, fs]
+                                        motion = motion / (motion.max(dim=-1, keepdim=True).values + 1e-8)
+                                        a_t = (a * 0.1 + motion * (a * 5.0 - a * 0.1)).unsqueeze(-1).unsqueeze(-1)
+                                        alphas.append(a_t)
+                                    else:
+                                        alphas.append(a)
 
                                 # EMA update (works with both scalar and per-token alpha)
-                                new_ema_long_k = alpha_long * evicted_k_mean + (1 - alpha_long) * old_ema_long_k
-                                new_ema_long_v = alpha_long * evicted_v_mean + (1 - alpha_long) * old_ema_long_v
-                                new_ema_short_k = alpha_short * evicted_k_mean + (1 - alpha_short) * old_ema_short_k
-                                new_ema_short_v = alpha_short * evicted_v_mean + (1 - alpha_short) * old_ema_short_v
-
-                                temp_k[:, ema_long_start:ema_long_end] = new_ema_long_k
-                                temp_v[:, ema_long_start:ema_long_end] = new_ema_long_v
-                                temp_k[:, ema_short_start:ema_short_end] = new_ema_short_k
-                                temp_v[:, ema_short_start:ema_short_end] = new_ema_short_v
+                                for i, (lo, a) in enumerate(zip(mem_lo, alphas)):
+                                    temp_k[:, lo:lo + frame_seqlen] = a * evicted_k_mean + (1 - a) * old_k[i]
+                                    temp_v[:, lo:lo + frame_seqlen] = a * evicted_v_mean + (1 - a) * old_v[i]
 
                                 # Store for _apply_cache_updates
-                                alpha_long_for_cache = alpha_long
-                                alpha_short_for_cache = alpha_short
+                                alpha_list_for_cache = alphas
                                 evicted_k_for_cache = evicted_k_mean
                                 evicted_v_for_cache = evicted_v_mean
                             else:
                                 # No evicted tokens, keep old EMA
-                                temp_k[:, ema_long_start:ema_long_end] = old_ema_long_k
-                                temp_v[:, ema_long_start:ema_long_end] = old_ema_long_v
-                                temp_k[:, ema_short_start:ema_short_end] = old_ema_short_k
-                                temp_v[:, ema_short_start:ema_short_end] = old_ema_short_v
+                                for i, lo in enumerate(mem_lo):
+                                    temp_k[:, lo:lo + frame_seqlen] = old_k[i]
+                                    temp_v[:, lo:lo + frame_seqlen] = old_v[i]
 
                         # FIFO shift Recent
                         k_recent = kv_cache["k"][:, recent_start + num_evicted_tokens:recent_end].clone()
                         v_recent = kv_cache["v"][:, recent_start + num_evicted_tokens:recent_end].clone()
 
                         num_kept_recent = k_recent.shape[1]
-                        write_pos = ema_short_end
+                        write_pos = mem_end
                         temp_k[:, write_pos:write_pos + num_kept_recent] = k_recent
                         temp_v[:, write_pos:write_pos + num_kept_recent] = v_recent
                         write_pos += num_kept_recent
@@ -599,10 +1024,42 @@ class CausalWanSelfAttention(nn.Module):
                     ).type_as(v)
 
                     cache_relative_indices = torch.arange(0, num_cache_frames, device=k.device)
-                    roped_temp_k = causal_rope_apply(
-                        temp_k[:, :local_end_index].view(b, num_cache_frames, frame_seqlen, n, d).flatten(1, 2),
-                        cache_grid_sizes, freqs, relative_frame_indices=cache_relative_indices
-                    ).type_as(v)
+                    if self.compression_method in ('cluster', 'role'):
+                        # Memory slots no longer sit at their own (h,w): content merging
+                        # moved them, so the spatial half of RoPE must follow
+                        # proto_spatial.  For 'role', diagonal heads keep the identity
+                        # mapping and only non-diagonal heads use the drifted position,
+                        # hence a PER-HEAD spatial index [B, n_mem*fs, n].
+                        ident = torch.arange(frame_seqlen, device=k.device)
+                        n_mem = ema_tokens // frame_seqlen
+                        psm = kv_cache.get("proto_spatial_mem")
+                        if psm is None:
+                            psm = ident.view(1, 1, -1).expand(b, n_mem, -1).float()
+                        comp_sp = psm.round().long().clamp(0, frame_seqlen - 1)   # [B, n_mem, fs]
+                        comp_sp = comp_sp.reshape(b, n_mem * frame_seqlen)
+                        comp_sp = comp_sp.unsqueeze(-1).expand(-1, -1, n)         # [B, n_mem*fs, n]
+                        if self.compression_method == 'role' and self.diag_mask is not None:
+                            dm = self.diag_mask.to(k.device).view(1, 1, -1)
+                            ident2 = ident.repeat(n_mem).view(1, -1, 1).expand(b, -1, n)
+                            comp_sp = torch.where(dm, ident2, comp_sp)
+                        roped_temp_k = causal_rope_apply_with_spatial_indices(
+                            temp_k[:, :local_end_index], grid_sizes, freqs,
+                            sink_tokens=sink_tokens, num_rolled_tokens=ema_tokens,
+                            num_recent_tokens=local_start_index - (sink_tokens + ema_tokens),
+                            num_new_tokens=num_new_tokens, frame_seqlen=frame_seqlen,
+                            compressed_temporal_indices=None,
+                            compressed_spatial_indices=comp_sp,
+                            global_end_frame=current_end // frame_seqlen,
+                            use_block_rope=self.use_block_rope,
+                            local_attn_size=self.local_attn_size,
+                            sink_frames=self.sink_size,
+                            recent_frames=(local_start_index - (sink_tokens + ema_tokens)) // frame_seqlen,
+                        ).type_as(v)
+                    else:
+                        roped_temp_k = causal_rope_apply(
+                            temp_k[:, :local_end_index].view(b, num_cache_frames, frame_seqlen, n, d).flatten(1, 2),
+                            cache_grid_sizes, freqs, relative_frame_indices=cache_relative_indices
+                        ).type_as(v)
 
                     # Compute temporal/spatial indices for new tokens
                     new_token_positions = torch.arange(num_new_tokens, device=q.device)
@@ -625,11 +1082,12 @@ class CausalWanSelfAttention(nn.Module):
                         "current_end": current_end,
                         "is_recompute": is_recompute,
                         "num_evicted_tokens": num_evicted_tokens,
-                        "alpha_long_tensor": alpha_long_for_cache,
-                        "alpha_short_tensor": alpha_short_for_cache,
+                        "alpha_list": alpha_list_for_cache,
                         "evicted_k_mean": evicted_k_for_cache,
                         "evicted_v_mean": evicted_v_for_cache,
                         "ema_adaptive": self.ema_adaptive,
+                        "cluster_result": cluster_for_cache,
+                        "num_ema_frames": num_ema_frames,
                     }
 
                 else:
@@ -795,6 +1253,8 @@ class CausalWanSelfAttention(nn.Module):
                     v_cat,
                     deterministic=True
                 )
+                if ATTN_LOGGER.active:
+                    ATTN_LOGGER.record(roped_query, k_cat)
             else:
                 window_start = max(0, local_end_index - self.max_attention_size)
 
@@ -804,6 +1264,9 @@ class CausalWanSelfAttention(nn.Module):
                     temp_v_active[:, window_start:local_end_index],
                     deterministic=True
                 )
+                if ATTN_LOGGER.active:
+                    ATTN_LOGGER.record(
+                        roped_query, roped_temp_k[:, window_start:local_end_index])
 
         # output
         x = x.flatten(2)
@@ -993,7 +1456,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                  compression_method='eviction',
                  ema_alpha_long=0.01,
                  ema_alpha_short=0.1,
-                 ema_adaptive=False):
+                 ema_adaptive=False,
+                 ema_alphas=None,
+                 ema_alphas_diag=None,
+                 ema_alphas_nondiag=None,
+                 nondiag_memory='ema',
+                 head_types_csv=None,
+                 diag_threshold=None,
+                 head_types_column='diag_share'):
         r"""
         Initialize the diffusion model backbone.
 
@@ -1073,6 +1543,41 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                                     compression_method, ema_alpha_long, ema_alpha_short, ema_adaptive)
             for _ in range(num_layers)
         ])
+        # Memory-slot rates.  One memory frame per alpha; the recent window shrinks
+        # by the same amount so the cache stays `local_attn_size` frames long.
+        # Injected after the blocks exist, like the head masks below.
+        if ema_alphas:
+            for blk in self.blocks:
+                blk.self_attn.ema_alphas = [float(a) for a in ema_alphas]
+        # 'role' only: override the rate per head type (see CausalWanSelfAttention).
+        n_slots = len(ema_alphas) if ema_alphas else 2
+        for name, val in (("ema_alphas_diag", ema_alphas_diag),
+                          ("ema_alphas_nondiag", ema_alphas_nondiag)):
+            if val is None:
+                continue
+            val = [float(a) for a in val]
+            if len(val) != n_slots:
+                raise ValueError(
+                    f"{name} has {len(val)} entries but there are {n_slots} memory "
+                    f"frames; give one alpha per frame (repeat a value to merge slots)")
+            for blk in self.blocks:
+                setattr(blk.self_attn, name, val)
+
+        if nondiag_memory not in ('ema', 'sink'):
+            raise ValueError(f"nondiag_memory must be 'ema' or 'sink', got {nondiag_memory!r}")
+        for blk in self.blocks:
+            blk.self_attn.nondiag_memory = nondiag_memory
+
+        # 'role' mode: per-layer diagonal/non-diagonal head masks.  Injected after the
+        # blocks exist because the split is a measured property, not an architecture one.
+        self.head_types_csv = head_types_csv
+        if head_types_csv is not None:
+            dm = load_head_types(head_types_csv, num_layers, num_heads, diag_threshold,
+                                 column=head_types_column)
+            for li, blk in enumerate(self.blocks):
+                blk.self_attn.diag_mask = dm[li].clone()
+            self.diag_mask_all = dm
+
         # head
         self.head = CausalHead(dim, out_dim, patch_size, eps)
 
@@ -1292,18 +1797,17 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                     is_recompute = update_info.get("is_recompute", False)
                     num_evicted_tokens = update_info.get("num_evicted_tokens", 0)
                     # Alpha tensors from forward() (scalar or per-token tensor)
-                    alpha_long = update_info.get("alpha_long_tensor", 0.01)
-                    alpha_short = update_info.get("alpha_short_tensor", 0.1)
+                    alpha_list = update_info.get("alpha_list", [0.01, 0.1])
                     evicted_k_mean_from_fwd = update_info.get("evicted_k_mean")
                     evicted_v_mean_from_fwd = update_info.get("evicted_v_mean")
                     is_adaptive = update_info.get("ema_adaptive", False)
+                    cluster_result = update_info.get("cluster_result")
 
-                    frame_seqlen = ema_tokens // 2  # 2 EMA frames
-                    ema_long_start = sink_tokens
-                    ema_long_end = sink_tokens + frame_seqlen
-                    ema_short_start = ema_long_end
-                    ema_short_end = ema_short_start + frame_seqlen
-                    recent_start = ema_short_end
+                    num_ema_frames = update_info.get("num_ema_frames", 2)
+                    frame_seqlen = ema_tokens // num_ema_frames
+                    mem_start = sink_tokens
+                    mem_end = sink_tokens + ema_tokens
+                    recent_start = mem_end
 
                     # Only do cache layout update at t=1000 (not recompute)
                     if not is_recompute:
@@ -1312,35 +1816,39 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                         # Check if EMA is initialized
                         ema_initialized = "ema_initialized" in cache and cache["ema_initialized"]
 
-                        if not ema_initialized:
-                            # First time: use pre-computed values from forward()
+                        if cluster_result is not None:
+                            # cluster/role: forward() already produced the memory for this
+                            # step -- both the seed at first eviction and every later
+                            # content merge.  Write it verbatim; falling through to the
+                            # 'ema' init below would overwrite the seed with a global mean
+                            # (all prototypes identical -> argmax collapse).
+                            mem_k, mem_v, ps_mem = cluster_result
+                            cache["k"][:, sink_tokens:sink_tokens + ema_tokens] = mem_k
+                            cache["v"][:, sink_tokens:sink_tokens + ema_tokens] = mem_v
+                            cache["proto_spatial_mem"] = ps_mem
+                            cache["ema_initialized"] = True
+                        elif not ema_initialized:
+                            # First time: every memory slot starts from the same seed;
+                            # they diverge afterwards because each has its own alpha.
                             if evicted_k_mean_from_fwd is not None:
-                                cache["k"][:, ema_long_start:ema_long_end] = evicted_k_mean_from_fwd
-                                cache["v"][:, ema_long_start:ema_long_end] = evicted_v_mean_from_fwd
-                                cache["k"][:, ema_short_start:ema_short_end] = evicted_k_mean_from_fwd
-                                cache["v"][:, ema_short_start:ema_short_end] = evicted_v_mean_from_fwd
+                                seed_k, seed_v = evicted_k_mean_from_fwd, evicted_v_mean_from_fwd
                             elif num_evicted_tokens > 0:
                                 evicted_k = cache["k"][:, recent_start:recent_start + num_evicted_tokens]
                                 evicted_v = cache["v"][:, recent_start:recent_start + num_evicted_tokens]
-                                evicted_k_mean = evicted_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
-                                evicted_v_mean = evicted_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
-                                cache["k"][:, ema_long_start:ema_long_end] = evicted_k_mean
-                                cache["v"][:, ema_long_start:ema_long_end] = evicted_v_mean
-                                cache["k"][:, ema_short_start:ema_short_end] = evicted_k_mean
-                                cache["v"][:, ema_short_start:ema_short_end] = evicted_v_mean
+                                seed_k = evicted_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
+                                seed_v = evicted_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
                             else:
-                                cache["k"][:, ema_long_start:ema_long_end] = cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
-                                cache["v"][:, ema_long_start:ema_long_end] = cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
-                                cache["k"][:, ema_short_start:ema_short_end] = cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
-                                cache["v"][:, ema_short_start:ema_short_end] = cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
+                                seed_k = cache["k"][:, recent_start:recent_start + frame_seqlen].clone()
+                                seed_v = cache["v"][:, recent_start:recent_start + frame_seqlen].clone()
+                            cache["k"][:, mem_start:mem_end] = seed_k.repeat(1, num_ema_frames, 1, 1)
+                            cache["v"][:, mem_start:mem_end] = seed_v.repeat(1, num_ema_frames, 1, 1)
                             cache["ema_initialized"] = True
                         else:
                             # Update EMA using alpha tensors from forward()
                             if num_evicted_tokens > 0:
-                                old_ema_long_k = cache["k"][:, ema_long_start:ema_long_end].clone()
-                                old_ema_long_v = cache["v"][:, ema_long_start:ema_long_end].clone()
-                                old_ema_short_k = cache["k"][:, ema_short_start:ema_short_end].clone()
-                                old_ema_short_v = cache["v"][:, ema_short_start:ema_short_end].clone()
+                                mem_lo = [sink_tokens + i * frame_seqlen for i in range(num_ema_frames)]
+                                old_k = [cache["k"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
+                                old_v = [cache["v"][:, lo:lo + frame_seqlen].clone() for lo in mem_lo]
 
                                 # Use pre-computed evicted mean from forward() if available
                                 if evicted_k_mean_from_fwd is not None:
@@ -1352,14 +1860,13 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                                     evicted_k_mean = evicted_k.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
                                     evicted_v_mean = evicted_v.mean(dim=1, keepdim=True).expand(-1, frame_seqlen, -1, -1)
 
-                                # alpha_long/alpha_short are either scalar or [B, frame_seqlen, 1, 1] tensor
-                                cache["k"][:, ema_long_start:ema_long_end] = alpha_long * evicted_k_mean + (1 - alpha_long) * old_ema_long_k
-                                cache["v"][:, ema_long_start:ema_long_end] = alpha_long * evicted_v_mean + (1 - alpha_long) * old_ema_long_v
-                                cache["k"][:, ema_short_start:ema_short_end] = alpha_short * evicted_k_mean + (1 - alpha_short) * old_ema_short_k
-                                cache["v"][:, ema_short_start:ema_short_end] = alpha_short * evicted_v_mean + (1 - alpha_short) * old_ema_short_v
+                                # each alpha is either scalar or [B, frame_seqlen, 1, 1]
+                                for i, (lo, a) in enumerate(zip(mem_lo, alpha_list)):
+                                    cache["k"][:, lo:lo + frame_seqlen] = a * evicted_k_mean + (1 - a) * old_k[i]
+                                    cache["v"][:, lo:lo + frame_seqlen] = a * evicted_v_mean + (1 - a) * old_v[i]
 
                         # FIFO shift Recent
-                        remaining_recent = local_start_index - ema_short_end
+                        remaining_recent = local_start_index - mem_end
                         if remaining_recent > 0 and num_evicted_tokens > 0:
                             cache["k"][:, recent_start:recent_start + remaining_recent] = cache["k"][:, recent_start + num_evicted_tokens:current_local_end].clone()
                             cache["v"][:, recent_start:recent_start + remaining_recent] = cache["v"][:, recent_start + num_evicted_tokens:current_local_end].clone()
@@ -1514,7 +2021,12 @@ class CausalWanModel(ModelMixin, ConfigMixin):
 
         cache_update_info = None
         cache_update_infos = []  # Collect cache update info for all blocks
+        if ATTN_LOGGER.enabled:
+            ATTN_LOGGER.begin_forward(current_start, math.prod(grid_sizes[0][1:]).item())
+
         for block_index, block in enumerate(self.blocks):
+            if ATTN_LOGGER.active:
+                ATTN_LOGGER.set_layer(block_index)
             # print(f"block_index: {block_index}")
             if torch.is_grad_enabled() and self.gradient_checkpointing:
                 kwargs.update(

@@ -1,0 +1,44 @@
+# Role-split memory — 120s, diagonal 2 EMA slots / non-diagonal 4 SINK slots
+# Cache structure: [Sink 3] + [Memory 4] + [Recent 2] + [New 3] = 12
+#
+# The cache is one tensor, so every head attends the same 4 memory frames.  A head
+# type gets "k slots" by having k DISTINCT alphas: duplicated alphas start from the
+# same seed and stay bit-identical, acting as one memory that is read twice.
+#   diagonal     -> [0.003, 0.003, 0.1, 0.1]  = 2 distinct (slow, fast), each doubled
+#   non-diagonal -> the 4 slots are FROZEN early frames (extra sink), never updated
+
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+num_frame_per_block: 3
+
+model_name: Wan2.1-T2V-1.3B
+model_kwargs:
+  local_attn_size: 12
+  timestep_shift: 5.0
+  sink_size: 3
+  recent_size: 2
+  use_block_rope: true
+  compression_method: role
+  ema_alphas: [0.003, 0.01, 0.03, 0.1]          # 물리 memory frame 수 = 4
+  ema_alphas_diag: [0.003, 0.003, 0.1, 0.1]     # 대각 head: 구분되는 memory 2개
+  nondiag_memory: sink                          # 비대각 head: memory 대신 sink 4장
+  head_types_csv: attn_logs/head_groups_sink0/head_types.csv
+  diag_threshold: 0.5
+
+# Inference
+data_path: prompts/moviegenbench_128_refined.txt
+output_folder: outputs/selfforcing_role/120s_diag2_ndsink
+inference_iter: -1
+num_output_frames: 480
+use_ema: true
+seed: 0
+num_samples: 1
+save_with_index: true
+global_sink: true
+context_noise: 0
+
+generator_ckpt: checkpoints/self_forcing_dmd.pt

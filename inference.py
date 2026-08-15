@@ -11,6 +11,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, SequentialSampler
 from torch.utils.data.distributed import DistributedSampler
 from torchvision.io import write_video
+from utils.attn_logger import ATTN_LOGGER
 from tqdm import tqdm
 
 from pipeline import CausalInferencePipeline
@@ -179,6 +180,23 @@ latent_w = getattr(config, "latent_w", 104)
 # ---------------------------------------------------------------------------
 # Inference loop
 # ---------------------------------------------------------------------------
+# Attention logging (env-gated so the CLI surface is unchanged):
+#   ATTN_LOG_DIR=... ATTN_LOG_BLOCKS=20,30 python inference.py ...
+_attn_dir = os.environ.get("ATTN_LOG_DIR")
+if _attn_dir:
+    _blocks = [int(b) for b in os.environ.get("ATTN_LOG_BLOCKS", "30").split(",") if b.strip()]
+    ATTN_LOGGER.configure(
+        blocks=_blocks,
+        num_frame_per_block=config.num_frame_per_block,
+        frame_seq_length=pipeline.frame_seq_length,
+        meta=dict(config_path=args.config_path,
+                  compression_method=str(config.model_kwargs.get("compression_method", "?")),
+                  local_attn_size=int(config.model_kwargs.local_attn_size),
+                  sink_size=int(config.model_kwargs.get("sink_size", 0))),
+    )
+    os.makedirs(_attn_dir, exist_ok=True)
+    print(f"[attn_logger] blocks={_blocks} -> {_attn_dir}")
+
 for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
     idx = batch_data['idx'].item()
 
@@ -234,6 +252,11 @@ for i, batch_data in tqdm(enumerate(dataloader), disable=(local_rank != 0)):
         model_type = "regular"
 
     # Save video
+    if _attn_dir and ATTN_LOGGER.enabled:
+        _p = ATTN_LOGGER.save(os.path.join(_attn_dir, f"attn_idx{int(idx):05d}.npz"))
+        print(f"[attn_logger] wrote {_p}")
+        ATTN_LOGGER.reset()
+
     if idx < num_prompts:
         for seed_idx in range(config.num_samples):
             if config.save_with_index:

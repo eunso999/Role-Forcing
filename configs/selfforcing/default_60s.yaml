@@ -1,0 +1,44 @@
+# Plain Self-Forcing (no memory tokens) — 60s (240 latent frames)
+#
+# Cache structure: [Sink sink_size] + [Recent] + [New num_frame_per_block]
+#   recent = local_attn_size - sink_size - num_frame_per_block
+#
+# compression_method: eviction is simple FIFO -- evicted frames are DISCARDED, not
+# compressed into memory tokens.  sink_size is therefore the single knob: raising it
+# pins more early frames and shrinks the sliding recent window by the same amount.
+#
+#   sink_size 0 -> recent 9    (pure sliding window)
+#   sink_size 3 -> recent 6
+#   sink_size 6 -> recent 3
+#   sink_size 9 -> recent 0    (sink saturates; nothing but the current block is recent)
+
+denoising_step_list:
+- 1000
+- 750
+- 500
+- 250
+warp_denoising_step: true
+num_frame_per_block: 3
+
+model_name: Wan2.1-T2V-1.3B
+model_kwargs:
+  local_attn_size: 12
+  timestep_shift: 5.0
+  sink_size: 3
+  recent_size: 4
+  use_block_rope: true
+  compression_method: eviction
+
+# Inference
+data_path: prompts/moviegenbench_128_refined.txt
+output_folder: outputs/selfforcing_default/60s
+inference_iter: -1
+num_output_frames: 240
+use_ema: true
+seed: 0
+num_samples: 1
+save_with_index: true
+global_sink: true
+context_noise: 0
+
+generator_ckpt: checkpoints/self_forcing_dmd.pt
